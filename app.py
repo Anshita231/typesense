@@ -183,6 +183,8 @@ KNOWN_BRANDS = {
     for x in brands_df.iloc[:, 0].dropna()
 }
 
+MAX_BRAND_WORDS = max((len(b.split()) for b in KNOWN_BRANDS), default=1)
+
 attributes_df = pd.read_excel(
     os.path.join(BASE_DIR, "data", "Attributes.xlsx")
 )
@@ -278,13 +280,24 @@ def parse_query(query):
     attributes = []
     remaining = []
 
-    for word in words:
-        if word in KNOWN_BRANDS:
-            brand = word
-        else:
-            remaining.append(word)
-            if word in KNOWN_ATTRIBUTES:
-                attributes.append(word)
+    i = 0
+    while i < len(words):
+        matched_span = 0
+        for span in range(min(MAX_BRAND_WORDS, len(words) - i), 0, -1):
+            candidate = " ".join(words[i:i + span])
+            if candidate in KNOWN_BRANDS:
+                if brand is None:          # first brand found wins, not last
+                    brand = candidate
+                matched_span = span
+                break
+        if matched_span:
+            i += matched_span
+            continue
+        word = words[i]
+        remaining.append(word)
+        if word in KNOWN_ATTRIBUTES:
+            attributes.append(word)
+        i += 1
 
     return {
         "material_id": material_id,
@@ -497,6 +510,7 @@ def search():
         model_candidate = find_model_candidate(clean_query)
 
     known_model_results = []
+    known_model_results_other_brand = []
     _THREAD_LIKE_MODEL_NO = re.compile(r'^m\d{1,3}$', re.IGNORECASE)
     _MODELNO_SEARCH_PER_PAGE = 50
     try:
@@ -544,6 +558,7 @@ def search():
                     seen_hit_ids.add(mid)
 
         padded_query = " " + query + " "
+        qualifying_mids = []
         for hit in model_no_hits:
             mno_doc = hit["document"]
             model_no = (mno_doc.get("modelNo") or "").strip().lower()
@@ -571,21 +586,56 @@ def search():
             if mid is None:
                 continue
 
-            found_doc = None
-            is_temp = False
-            try:
-                found_doc = client.collections["spec"].documents[str(mid)].retrieve()
-            except Exception:
-                try:
-                    found_doc = client.collections["temp"].documents[str(mid)].retrieve()
-                    is_temp = True
-                except Exception:
-                    continue
+            # dedup while preserving first-seen (best text-match) order
+            if mid not in qualifying_mids:
+                qualifying_mids.append(mid)
 
+        # batched lookup: at most 2 round trips total instead of one
+        # retrieve() per qualifying hit (was up to _MODELNO_SEARCH_PER_PAGE
+        # per variant before filtering)
+        found_docs_by_mid = {}
+        is_temp_by_mid = {}
+
+        if qualifying_mids:
+            id_list = ",".join(str(m) for m in qualifying_mids[:250])
+            try:
+                spec_batch = client.collections["spec"].documents.search({
+                    "q": "*",
+                    "query_by": "productName",
+                    "filter_by": f"materialId:=[{id_list}]",
+                    "per_page": min(len(qualifying_mids), 250)
+                })
+                for h in spec_batch.get("hits", []):
+                    d = h["document"]
+                    found_docs_by_mid[d["materialId"]] = d
+                    is_temp_by_mid[d["materialId"]] = False
+            except Exception:
+                pass
+
+            missing_mids = [m for m in qualifying_mids if m not in found_docs_by_mid]
+            if missing_mids:
+                missing_id_list = ",".join(str(m) for m in missing_mids[:250])
+                try:
+                    temp_batch = client.collections["temp"].documents.search({
+                        "q": "*",
+                        "query_by": "productName",
+                        "filter_by": f"materialId:=[{missing_id_list}]",
+                        "per_page": min(len(missing_mids), 250)
+                    })
+                    for h in temp_batch.get("hits", []):
+                        d = h["document"]
+                        found_docs_by_mid[d["materialId"]] = d
+                        is_temp_by_mid[d["materialId"]] = True
+                except Exception:
+                    pass
+
+        for mid in qualifying_mids:
+            found_doc = found_docs_by_mid.get(mid)
             if not found_doc:
                 continue
+            is_temp = is_temp_by_mid.get(mid, False)
 
-            known_model_results.append({
+            entry = {
                 'productName': found_doc.get('productName', ''),
                 'brandName': found_doc.get('brandName', ''),
                 'variantName': found_doc.get('variantName', ''),
@@ -598,9 +648,21 @@ def search():
                 'vendors': [] if is_temp else found_doc.get('vendors', []),
                 'ARCvendors': found_doc.get('ARCvendors', []),
                 'isTemporary': found_doc.get('isTemporary', 'true' if is_temp else 'false')
-            })
+            }
+            doc_brand = (found_doc.get('brandName') or '').strip().lower()
+            if brand and doc_brand and doc_brand != brand:
+                known_model_results_other_brand.append(entry)
+            else:
+                known_model_results.append(entry)
     except Exception:
         pass
+
+    if not brand:
+        # no brand was given at all, so there's no brand to filter by --
+        # other-brand bucket is moot in this case since nothing was excluded
+        known_model_results.extend(known_model_results_other_brand)
+    # else: a brand was given -- it's a hard filter, so other-brand hits
+    # are dropped even if that leaves known_model_results empty
 
     attribute_results = []
     query_attributes = attribute_matching.extract_query_attributes(q2)
@@ -814,7 +876,7 @@ def search():
         return jsonify(attach_vmi_tags(output, client))
 
 
-    def search_model_number(candidate, extra_text=""):
+    def search_model_number(candidate, extra_text="", brand=None):
         found = []
         found_seen = set()
 
@@ -832,7 +894,7 @@ def search():
         ]
 
         for q in model_queries:
-            results = client.collections['spec'].documents.search({
+            search_parameters = {
                 'q': q,
                 'query_by': 'productSpecification',
                 'per_page': 20,
@@ -846,7 +908,14 @@ def search():
                     'vendors.leadTime, vendors.VRC, ARCvendors, ARCvendors.UnitPrice,'
                     'ARCvendors.branchName, ARCvendors.arcLeadTime, ARCvendors.arcLeadTime,'
                     'ARCvendors.validityPeriod, ARCvendors.companyName'
-            })
+            }
+
+            if brand:
+                search_parameters['filter_by'] = f'brandName:={brand}'
+
+            results = client.collections['spec'].documents.search(search_parameters)
+            # no fallback: brand is a hard filter -- if the given brand has
+            # no match, we show nothing from this path rather than other brands
 
             for hit in results['hits']:
 
@@ -873,13 +942,13 @@ def search():
         return found
 
     if identifier_number:
-        output_model = search_model_number(identifier_number, extra_text=clean_query)
+        output_model = search_model_number(identifier_number, extra_text=clean_query, brand=brand)
         if output_model:
             return jsonify(attach_vmi_tags(output_model, client))
 
     model_candidate_results = []
     if model_candidate:
-        model_candidate_results = search_model_number(model_candidate)
+        model_candidate_results = search_model_number(model_candidate, brand=brand)
 
     expanded_queries = expand_query(clean_query)
 
@@ -950,6 +1019,9 @@ def search():
 
         for q in expanded_queries:
 
+            parsed3 = parse_query(q)
+            q_brand = parsed3["brand"] or brand
+
             temp_params = {
                 "q": q,
                 "query_by": "productName, variantName, productSpecification, productSpecification_normalized",
@@ -961,6 +1033,11 @@ def search():
                                 "categoryName, productSpecification, listPrice,"
                                 "UOM, shortDescription, ARCvendors, isTemporary"
             }
+
+            if q_brand:
+                temp_params["filter_by"] = f"brandName:={q_brand}"
+                # hard filter: no fallback -- if this brand has nothing in
+                # temp either, show nothing from this path
 
             temp_results = client.collections["temp"].documents.search(temp_params)
 
