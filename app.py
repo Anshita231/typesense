@@ -638,7 +638,6 @@ def search():
             entry = {
                 'productName': found_doc.get('productName', ''),
                 'brandName': found_doc.get('brandName', ''),
-                'variantName': found_doc.get('variantName', ''),
                 'categoryName': found_doc.get('categoryName', ''),
                 'MaterialId': found_doc.get('materialId', ''),
                 'productSpecification': found_doc.get('productSpecification', ''),
@@ -712,14 +711,14 @@ def search():
                             try:
                                 text_ranked = client.collections[collection_name].documents.search({
                                     "q": q_variant.strip() or "*",
-                                    "query_by": "productName, variantName, productSpecification, productSpecification_normalized",
-                                    "query_by_weights": "4,3,2,1",
+                                    "query_by": "productName, productSpecification, productSpecification_normalized",
+                                    "query_by_weights": "4,2,1",
                                     "filter_by": filter_by,
                                     "per_page": 20,
                                     "prioritize_num_matching_fields": True,
                                     "sort_by": "_text_match:desc",
                                     "include_fields":
-                                        "materialId, productName, brandName, variantName, categoryName,"
+                                        "materialId, productName, brandName, categoryName,"
                                         "productSpecification, listPrice, UOM, shortDescription, vendors, ARCvendors"
                                 })
                             except Exception as e:
@@ -753,7 +752,6 @@ def search():
                     attribute_results.append({
                         'productName': doc.get('productName', ''),
                         'brandName': doc.get('brandName', ''),
-                        'variantName': doc.get('variantName', ''),
                         'categoryName': doc.get('categoryName', ''),
                         'MaterialId': mid,
                         'productSpecification': doc.get('productSpecification', ''),
@@ -773,7 +771,6 @@ def search():
             output.append({
                 'productName': doc.get('productName', ''),
                 'brandName': doc.get('brandName', ''),
-                'variantName': doc.get('variantName', ''),
                 'categoryName': doc.get('categoryName', ''),
                 'MaterialId': doc.get('materialId', ''),
                 'productSpecification': doc.get('productSpecification', ''),
@@ -794,7 +791,6 @@ def search():
             output.append({
                 'productName': doc.get('productName', ''),
                 'brandName': doc.get('brandName', ''),
-                'variantName': doc.get('variantName', ''),
                 'categoryName': doc.get('categoryName', ''),
                 'MaterialId': doc.get('materialId', ''),
                 'productSpecification': doc.get('productSpecification', ''),
@@ -826,7 +822,6 @@ def search():
             output.append({
                 'productName': doc.get('productName', ''),
                 'brandName': doc.get('brandName', ''),
-                'variantName': doc.get('variantName', ''),
                 'categoryName': doc.get('categoryName', ''),
                 'MaterialId': doc.get('materialId', ''),
                 'productSpecification': doc.get('productSpecification', ''),
@@ -857,7 +852,6 @@ def search():
             output.append({
                 'productName': doc.get('productName', ''),
                 'brandName': doc.get('brandName', ''),
-                'variantName': doc.get('variantName', ''),
                 'categoryName': doc.get('categoryName', ''),
                 'MaterialId': doc.get('materialId', ''),
                 'productSpecification': doc.get('productSpecification', ''),
@@ -902,7 +896,7 @@ def search():
                 'num_typos': 0,
                 'drop_tokens_threshold': 0,
                 'include_fields':
-                    'materialId, productName, brandName, variantName, categoryName,'
+                    'materialId, productName, brandName, categoryName,'
                     'productSpecification, listPrice, UOM, shortDescription, vendors, vendors.companyName,'
                     'vendors.contractPrice, vendors.vrcListPrice,'
                     'vendors.leadTime, vendors.VRC, ARCvendors, ARCvendors.UnitPrice,'
@@ -928,7 +922,6 @@ def search():
                 found.append({
                     'productName': doc.get('productName', ''),
                     'brandName': doc.get('brandName', ''),
-                    'variantName': doc.get('variantName', ''),
                     'categoryName': doc.get('categoryName', ''),
                     'MaterialId': doc.get('materialId', ''),
                     'productSpecification': doc.get('productSpecification', ''),
@@ -969,12 +962,12 @@ def search():
         search_q = q.strip() or "*"
         search_parameters = {
             "q": search_q,
-            "query_by": "productName, variantName, productSpecification, productSpecification_normalized",
-            "query_by_weights": "4,3,2,1",
+            "query_by": "productName, productSpecification, productSpecification_normalized",
+            "query_by_weights": "4,2,1",
             "per_page": 100,
             "prioritize_num_matching_fields": True,
             "sort_by": "_text_match:desc",
-            "include_fields": "materialId, productName, brandName, variantName, categoryName,"
+            "include_fields": "materialId, productName, brandName, categoryName,"
                             "productSpecification, listPrice, UOM, shortDescription,"
                             "vendors, ARCvendors"
         }
@@ -1002,7 +995,6 @@ def search():
             output.append({
                 "productName": doc.get("productName", ""),
                 "brandName": doc.get("brandName", ""),
-                "variantName": doc.get("variantName", ""),
                 "categoryName": doc.get("categoryName", ""),
                 "MaterialId": material_id,
                 "productSpecification": doc.get("productSpecification", ""),
@@ -1024,12 +1016,12 @@ def search():
 
             temp_params = {
                 "q": q,
-                "query_by": "productName, variantName, productSpecification, productSpecification_normalized",
+                "query_by": "productName, productSpecification, productSpecification_normalized",
                 "query_by_weights": "4,3,2,1",
                 "per_page": remaining,
                 "prioritize_num_matching_fields": True,
                 "sort_by": "_text_match:desc",
-                "include_fields": "materialId, productName, brandName, variantName,"
+                "include_fields": "materialId, productName, brandName,"
                                 "categoryName, productSpecification, listPrice,"
                                 "UOM, shortDescription, ARCvendors, isTemporary"
             }
@@ -1054,7 +1046,6 @@ def search():
                 output.append({
                     "productName": doc.get("productName", ""),
                     "brandName": doc.get("brandName", ""),
-                    "variantName": doc.get("variantName", ""),
                     "categoryName": doc.get("categoryName", ""),
                     "MaterialId": material_id,
                     "productSpecification": doc.get("productSpecification", ""),
