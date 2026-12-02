@@ -1017,7 +1017,7 @@ def search():
             temp_params = {
                 "q": q,
                 "query_by": "productName, productSpecification, productSpecification_normalized",
-                "query_by_weights": "4,3,2,1",
+                "query_by_weights": "4,2,1",
                 "per_page": remaining,
                 "prioritize_num_matching_fields": True,
                 "sort_by": "_text_match:desc",
