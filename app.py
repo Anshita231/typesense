@@ -399,7 +399,7 @@ client = typesense.Client({
         'protocol': 'https'
     }],
     'api_key': os.getenv('TYPESENSE_API_KEY'),
-    'connection_timeout_seconds': 20
+    'connection_timeout_seconds': 5
 })
 
 @app.route("/")
