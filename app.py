@@ -898,7 +898,7 @@ def search():
                 'include_fields':
                     'materialId, productName, brandName, categoryName,'
                     'productSpecification, listPrice, UOM, shortDescription, vendors, vendors.companyName,'
-                    'vendors.contractPrice, vendors.vrcListPrice,'
+                    'vendors.contractPrice, vendors.vrcListPrice,vendors.city, vendors.pincode,'
                     'vendors.leadTime, vendors.VRC, ARCvendors, ARCvendors.UnitPrice,'
                     'ARCvendors.branchName, ARCvendors.arcLeadTime, ARCvendors.arcLeadTime,'
                     'ARCvendors.validityPeriod, ARCvendors.companyName'
