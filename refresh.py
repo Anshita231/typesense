@@ -17,8 +17,8 @@ load_dotenv()
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 USE_DATED_FILENAMES = True
 RETENTION_DAYS = 5
-TYPESENSE_HOST    = os.environ.get("TS_HOST", "")
-TYPESENSE_API_KEY = os.environ.get("TS_API_KEY", "").strip()
+TYPESENSE_HOST    = os.environ.get("TYPESENSE_HOST", "")
+TYPESENSE_API_KEY = os.environ.get("TYPESENSE_API_KEY", "").strip()
 
 PG_HOST     = os.environ.get("PG_HOST", "")
 PG_DATABASE = os.environ.get("PG_DATABASE", "")
