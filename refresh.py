@@ -1,13 +1,3 @@
-"""
-Typesense sync job (spec / temp / vmi_tags collections).
-
-Converted from the notebook so it can run unattended via a .bat file + Task Scheduler.
-The ONLY structural change vs. the notebook: filenames are generated from today's
-date automatically, so nothing needs to be hand-edited before each run.
-
-Everything downstream (SQL, normalization, grouping, upload) is unchanged.
-"""
-
 import os
 import re
 import sys
@@ -15,72 +5,61 @@ import json
 import time
 import traceback
 from datetime import datetime, timedelta
-
-import psycopg2
+import pg8000
 import pandas as pd
 import warnings
 import typesense
+import attribute_matching
+warnings.filterwarnings("ignore", category=UserWarning)
 from dotenv import load_dotenv
 
-import attribute_matching
-
-warnings.filterwarnings("ignore", category=UserWarning)
 load_dotenv()
-
-# ---------------------------------------------------------------------------
-# CONFIG  — the only things you might ever touch
-# ---------------------------------------------------------------------------
-
-# Where the intermediate .jsonl files get written.
-# Defaults to a "data" folder next to this script.
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-
-# True  -> filenames get today's date (MainData_27July.jsonl) and pile up as history
-# False -> fixed names (MainData.jsonl), overwritten each run, no clutter
 USE_DATED_FILENAMES = True
-
-# If dated files are kept, delete ones older than this many days (0 = keep forever)
 RETENTION_DAYS = 5
+TYPESENSE_HOST    = os.environ.get("TS_HOST", "")
+TYPESENSE_API_KEY = os.environ.get("TS_API_KEY", "").strip()
 
-# Credentials: read from .env (via load_dotenv() above) / real env vars.
-def _require_env(name):
-    val = os.environ.get(name)
-    if not val:
+PG_HOST     = os.environ.get("PG_HOST", "")
+PG_DATABASE = os.environ.get("PG_DATABASE", "")
+PG_USER     = os.environ.get("PG_USER", "")
+PG_PASSWORD = os.environ.get("PG_PASSWORD", "")
+PG_PORT     = int(os.environ.get("PG_PORT", ""))
+
+
+def get_db_connection():
+    if not PG_PASSWORD:
         raise RuntimeError(
-            f"Required env var {name} is missing or empty. Check that your "
-            f".env file is at {os.path.dirname(os.path.abspath(__file__))} "
-            f"(load_dotenv() only looks next to the script, or in the "
-            f"current working directory if run from elsewhere) and that "
-            f"{name} is spelled exactly as above with a value after '='."
+            "PG_PASSWORD is not set. Set it as an environment variable before running."
         )
-    return val
 
-TYPESENSE_HOST    = _require_env("TYPESENSE_HOST")
-TYPESENSE_API_KEY = _require_env("TYPESENSE_API_KEY")
+    return pg8000.connect(
+        host=PG_HOST,
+        database=PG_DATABASE,
+        user=PG_USER,
+        password=PG_PASSWORD,
+        port=PG_PORT,
+        timeout=30,
+        tcp_keepalive=True,
+    )
 
-PG_HOST     = _require_env("PG_HOST")
-PG_DATABASE = _require_env("PG_DATABASE")
-PG_USER     = _require_env("PG_USER")
-PG_PASSWORD = _require_env("PG_PASSWORD")
-PG_PORT     = int(_require_env("PG_PORT"))
-
-# ---------------------------------------------------------------------------
-# Filename helper — this is the piece that solves the "change name daily" problem
-# ---------------------------------------------------------------------------
+def _close_conn(conn, label):
+    if conn is None:
+        return
+    try:
+        conn.close()
+        print(f"\n{label} DB connection closed.")
+    except Exception:
+        pass
 
 os.makedirs(DATA_DIR, exist_ok=True)
 
-# e.g. "27July"  (matches your existing naming: day + full month name)
 DATE_TAG = datetime.now().strftime("%d%B")
 
-
 def path_for(stem: str) -> str:
-    """Build a full path for an intermediate file, dated or fixed per config."""
     name = f"{stem}_{DATE_TAG}.jsonl" if USE_DATED_FILENAMES else f"{stem}.jsonl"
     return os.path.join(DATA_DIR, name)
 
-
-# Every filename in the whole job now comes from these — nothing hardcoded.
 MAIN_RAW      = path_for("MainData")
 MAIN_GROUPED  = path_for("MainData_grouped")
 TEMP_RAW      = path_for("TempData")
@@ -88,9 +67,7 @@ TEMP_GROUPED  = path_for("TempData_grouped")
 VMI_RAW       = path_for("VMIData")
 VMI_GROUPED   = path_for("VMIData_grouped")
 
-
 def cleanup_old_files():
-    """Delete dated .jsonl files older than RETENTION_DAYS so disk doesn't fill up."""
     if not (USE_DATED_FILENAMES and RETENTION_DAYS > 0):
         return
     cutoff = time.time() - RETENTION_DAYS * 86400
@@ -103,11 +80,6 @@ def cleanup_old_files():
                     print(f"Cleaned old file: {fname}")
             except OSError:
                 pass
-
-
-# ---------------------------------------------------------------------------
-# Normalization (unchanged from notebook)
-# ---------------------------------------------------------------------------
 
 def normalize_productSpecification(spec_text):
     if pd.isna(spec_text):
@@ -158,18 +130,8 @@ def normalize_productSpecification(spec_text):
     text = text.strip()
     return text
 
-
-# ---------------------------------------------------------------------------
-# Model number extraction (self-contained port of the identifier-extraction
-# logic in app.py / search_app.py's parse_query — kept in sync manually).
-# Used to derive the "modelNos" collection from each material's own
-# productSpecification, so what gets stored here matches what a buyer's
-# search query is checked against at query time.
-# ---------------------------------------------------------------------------
-
 BRANDS_XLSX = os.path.join(DATA_DIR, "Brands.xlsx")
 ATTRIBUTES_XLSX = os.path.join(DATA_DIR, "Attributes.xlsx")
-
 
 def _load_word_set(path, label):
     try:
@@ -206,16 +168,7 @@ _IDENTIFIER_KEYWORD_RE = re.compile(
     re.IGNORECASE
 )
 
-
 def extract_model_number(spec_text):
-    """
-    Pull "MODEL NO X" (or PART NO / PART CODE / etc.) out of a material's
-    productSpecification. Same tail-walk logic as parse_query's
-    identifier_match handling: walks tokens after the keyword, skipping
-    leading descriptive words to find where the code actually starts,
-    stopping at a brand/attribute/stopword or a "/" that leads into a
-    description rather than more of the code.
-    """
     if not spec_text:
         return None
 
@@ -236,8 +189,7 @@ def extract_model_number(spec_text):
         is_blocked = clean in KNOWN_BRANDS or clean in KNOWN_ATTRIBUTES or clean in GENERIC_STOPWORDS
         fails_charset = not re.fullmatch(r'[a-z0-9\-/]+', clean)
 
-        if not id_tokens:
-            # Still looking for the start of the code.
+        if not id_tokens:   
             if is_blocked or fails_charset:
                 if i >= 4:
                     break
@@ -269,13 +221,7 @@ def extract_model_number(spec_text):
 
     return " ".join(id_tokens) if id_tokens else None
 
-
-# ---------------------------------------------------------------------------
-# Upload helper (retry logic from your VMI cell, reused everywhere)
-# ---------------------------------------------------------------------------
-
 def upload_file(client, collection, filepath, batch_size=5000, max_retries=5):
-    """Stream a grouped .jsonl file into a Typesense collection in batches."""
     def _import(batch, start_line):
         for attempt in range(1, max_retries + 1):
             try:
@@ -305,15 +251,7 @@ def upload_file(client, collection, filepath, batch_size=5000, max_retries=5):
     print(f"[{collection}] finished: {total}")
     return total
 
-
-# ---------------------------------------------------------------------------
-# Deletion helper — removes documents from Typesense that no longer exist
-# (or no longer qualify) on the Postgres side, so the collections don't
-# accumulate stale materialIds over time.
-# ---------------------------------------------------------------------------
-
 def get_existing_ids(client, collection):
-    """Fetch the set of all document ids currently in a Typesense collection."""
     ids = set()
     try:
         export_str = client.collections[collection].documents.export()
@@ -331,14 +269,7 @@ def get_existing_ids(client, collection):
             ids.add(str(doc["id"]))
     return ids
 
-
 def delete_stale_documents(client, collection, current_ids, batch_size=100):
-    """
-    Delete any document from `collection` whose id is not in `current_ids`
-    (i.e. it was removed, or no longer matches the source query's filters,
-    since the last sync). Deletes in batches via filter_by so a large
-    number of stale ids doesn't blow up a single request.
-    """
     existing_ids = get_existing_ids(client, collection)
     if not existing_ids:
         return 0
@@ -364,21 +295,7 @@ def delete_stale_documents(client, collection, current_ids, batch_size=100):
     print(f"[{collection}] total stale deleted: {deleted} / {len(stale_ids)} candidates")
     return deleted
 
-
-# ---------------------------------------------------------------------------
-# Derived collections: modelNos + erp_code_maps.
-#
-# Both are built from data already fetched for spec/temp — modelNo from
-# each material's own productSpecification, companyERPCode from the same
-# companyERPCodes list run_main/run_temp already group per material — so
-# no extra DB queries. Runs once, after BOTH spec and temp are grouped,
-# since either can contribute rows to either derived collection; running
-# it per-collection separately would make each call's delete_stale_documents
-# wrongly treat the other collection's still-valid materials as stale.
-# ---------------------------------------------------------------------------
-
 def upsert_docs(client, collection, docs, batch_size=5000):
-    """Upsert a list of dicts into a Typesense collection in batches."""
     total = 0
     for i in range(0, len(docs), batch_size):
         batch = docs[i:i + batch_size]
@@ -391,12 +308,10 @@ def upsert_docs(client, collection, docs, batch_size=5000):
     print(f"[{collection}] finished: {total}")
     return total
 
-
 def run_derived_collections(client, grouped, grouped_temp):
-    print("\n=== Derived: modelNos + erp_code_maps ===")
+    print("\n=== Derived: modelNos ===")
 
     model_no_docs = {}
-    erp_code_docs = {}
 
     for doc in list(grouped.values()) + list(grouped_temp.values()):
         material_id = doc.get("materialId")
@@ -412,46 +327,18 @@ def run_derived_collections(client, grouped, grouped_temp):
                 "materialId": int(material_id)
             }
 
-        for code in doc.get("companyERPCodes", []) or []:
-            if not code:
-                continue
-            # id = the ERP code itself, so upserts naturally replace a
-            # code's old materialId/spec if it ever gets remapped.
-            erp_code_docs[str(code)] = {
-                "id": str(code),
-                "companyERPCode": code,
-                "companyProdSpec": doc.get("productSpecification"),
-                "materialId": int(material_id)
-            }
-
     print("model numbers extracted:", len(model_no_docs))
-    print("erp code mappings:", len(erp_code_docs))
 
     if model_no_docs:
         upsert_docs(client, "modelNos", list(model_no_docs.values()))
     delete_stale_documents(client, "modelNos", model_no_docs.keys())
 
-    if erp_code_docs:
-        upsert_docs(client, "erp_code_maps", list(erp_code_docs.values()))
-    delete_stale_documents(client, "erp_code_maps", erp_code_docs.keys())
-
 ATTRIBUTE_COLLECTION = "materialAttributes"
 
-
 def build_attribute_doc(material_id, raw_product_spec_json):
-    """
-    Returns a materialAttributes document ({id, materialId, attr_...}) for
-    one material, or None if nothing worth writing was found. Never
-    touches the spec/temp document — this is written into its own
-    collection separately, see run_material_attributes().
-    """
     parsed = attribute_matching.parse_product_spec_json(raw_product_spec_json)
     fields = {}
     for key, entry in parsed.items():
-        # Only the canonical keys we've actually reviewed and declared in
-        # materialAttributes' schema — parse_product_spec_json() can
-        # return long-tail keys too (unreviewed raw types), which aren't
-        # declared anywhere and would fail to index if written.
         if key not in attribute_matching.KNOWN_ATTRIBUTE_KEYS:
             continue
         norm = entry.get("normalized")
@@ -468,24 +355,12 @@ def build_attribute_doc(material_id, raw_product_spec_json):
     return {
         "id": mid_str,
         "materialId": int(material_id),
-        # See create_attribute_collection.py — Typesense's reserved "id"
-        # field can't be used as query_by, so this duplicate string field
-        # exists purely to give a "q": "*" match-all search a valid
-        # query_by target.
         "materialIdStr": mid_str,
         **fields
     }
 
 
 def run_material_attributes(client, grouped, material_json, grouped_temp, temp_material_json):
-    """
-    Builds materialAttributes from BOTH spec and temp materials (a material
-    could be in either) and syncs it — upsert what's current, delete
-    what's now stale. Runs once, after both run_main and run_temp, for the
-    same reason run_derived_collections does: running it per-collection
-    separately would make each call's delete_stale_documents wrongly treat
-    the other collection's still-valid materials as stale.
-    """
     print(f"\n=== Derived: {ATTRIBUTE_COLLECTION} ===")
 
     docs = {}
@@ -506,77 +381,60 @@ def run_material_attributes(client, grouped, material_json, grouped_temp, temp_m
         upsert_docs(client, ATTRIBUTE_COLLECTION, list(docs.values()))
     delete_stale_documents(client, ATTRIBUTE_COLLECTION, docs.keys())
 
-
-SPEC_WITH_ATTRIBUTES_COLLECTION = "specWithAttributes"
-
-
-def run_spec_with_attributes(client, grouped, material_json):
-    """
-    Builds specWithAttributes — STAGING/TEST collection only, spec/temp
-    are never touched by this. MAIN (spec) materials only — temp is
-    deliberately excluded. Each document is the FULL spec-shaped doc
-    (same fields grouped[mid] already carries — productName, vendors,
-    ARCvendors, everything) merged with that material's attr_* fields,
-    so a single Typesense query against this collection can combine
-    filter_by (attributes) with q (text) and let Typesense's own
-    relevance engine rank by both together — the thing spec/temp +
-    materialAttributes being separate collections can never do natively.
-
-    isTemporary is set explicitly to "false" here, since this only ever
-    processes main/spec materials.
-    """
-    print(f"\n=== Derived: {SPEC_WITH_ATTRIBUTES_COLLECTION} ===")
-
-    docs = {}
-    for mid, doc in grouped.items():
-        raw_json = material_json.get(mid)
-        attr_doc = build_attribute_doc(doc["materialId"], raw_json)
-        merged = dict(doc)
-        merged["isTemporary"] = "false"
-        if attr_doc:
-            for k, v in attr_doc.items():
-                if k not in ("id", "materialId"):
-                    merged[k] = v
-        docs[merged["id"]] = merged
-
-    print(f"materials in {SPEC_WITH_ATTRIBUTES_COLLECTION}: {len(docs)}")
-
-    if docs:
-        upsert_docs(client, SPEC_WITH_ATTRIBUTES_COLLECTION, list(docs.values()))
-    delete_stale_documents(client, SPEC_WITH_ATTRIBUTES_COLLECTION, docs.keys())
-
-
-# ---------------------------------------------------------------------------
-# The three pipelines (SQL + grouping unchanged from notebook)
-# ---------------------------------------------------------------------------
-
 def run_main(conn, client):
     print("\n=== MAIN (spec) ===")
     query = """
-    with cte as(
-      select cerp."materialId", c."companyName", cb."branchName", brc."unitPrice", brc."validityPeriod",
-             brc."leadTime",cerp."companyERPCode"
-      from "buyerRateContracts" brc
-      join "companyERPCodeMap" cerp on brc."companyERPCodeMapId" = cerp."companyERPCodeMapId"
-      join "companies" c on c."companyId" = brc."companyId" and c."statusId" = '1'
-      left join "companyBranches" cb on cb."branchId" = brc."branchId" and cb."statusId" = '1'
-      where brc."statusId" = '1' and cerp."statusId" = '1'
-    )
-    select mm."materialId", mb."brandName", mc."categoryName", mm."productName", mm."variantName",
-    mm."productSpecification", mm."productSpecificationJSON", mm."productDescription", mm."shortDescription",mm."listPrice", concat(mm."UOMValue", ' ', mm."UOM") as "UOM",
-    case when vrci."materialId" is not null then 'VRC' end as "VRC", c."companyName", vrc."geoMapType", s."stateName",
-    vrci."listPrice" as "vrcListPrice", vrci."discount", vrci."contractPrice", vrci."leadTime",
-    case when cte."materialId" is not null then 'ARC' end as "ARC", cte."companyName" as "arcCompanyName",
-    cte."branchName", cte."unitPrice", cte."validityPeriod", cte."companyERPCode", cte."leadTime" as "arcLeadTime"
-    from "materialMaster" mm
-    left join "vendorRateContractItem" vrci on vrci."materialId" = mm."materialId" and vrci."statusId" = '1'
-    left join "vendorRateContract" vrc on vrc."vendorRateContractId" = vrci."vendorRateContractId" and vrc."statusId" = '1'
-    left join cte on cte."materialId" = mm."materialId"
-    left join "materialBrands" mb on mb."brandId" = mm."brandId"
-    left join "materialCategories" mc on mc."categoryId" = mm."categoryId"
-    left join "companies" c on c."companyId" = vrc."companyId" and c."statusId" = '1'
-    left join "states" s on s."stateId" = c."stateId"
-    where mm."statusId" = '1' and mm."productSpecification" is not null and mm."materialId"::text not ilike '7%';
+            WITH cte AS (
+            SELECT cerp."materialId", c."companyName", cb."branchName", brc."unitPrice", brc."validityPeriod", brc."leadTime",
+                cerp."companyERPCode"
+            FROM "buyerRateContracts" brc
+            JOIN "companyERPCodeMap" cerp ON brc."companyERPCodeMapId" = cerp."companyERPCodeMapId"
+            JOIN "companies" c ON c."companyId" = brc."companyId" AND c."statusId" = '1'
+            LEFT JOIN "companyBranches" cb ON cb."branchId" = brc."branchId" AND cb."statusId" = '1'
+            WHERE brc."statusId" = '1' AND cerp."statusId" = '1'
+        )
+
+        SELECT mm."materialId", mb."brandName",
+            COALESCE(mc."categoryName", mc_original."categoryName") AS "categoryName",
+            COALESCE(mp."productName", mm."productName") AS "productName",
+            mm."variantName",
+            mm."productSpecification",
+            mm."productSpecificationJSON",
+            mm."productDescription",
+            mm."shortDescription",
+            mm."listPrice",
+            CONCAT(mm."UOMValue", ' ', mm."UOM") AS "UOM",
+            CASE WHEN vrci."materialId" IS NOT NULL THEN 'VRC' END AS "VRC",
+            c."companyName",
+            vrc."geoMapType",
+            s."stateName",
+            c."city",
+            c."pinCode"::text AS "pinCode",
+            vrci."listPrice" AS "vrcListPrice",
+            vrci."discount",
+            vrci."contractPrice",
+            vrci."leadTime",
+            CASE WHEN cte."materialId" IS NOT NULL THEN 'ARC' END AS "ARC",
+            cte."companyName" AS "arcCompanyName",
+            cte."branchName",
+            cte."unitPrice",
+            cte."validityPeriod",
+            cte."companyERPCode",
+            cte."leadTime" AS "arcLeadTime"
+
+        FROM "materialMaster" mm
+        LEFT JOIN "materialProduct" mp ON mp."materialProductId" = mm."materialProductId"
+        LEFT JOIN "materialCategories" mc ON mc."categoryId" = mp."categoryId"
+        LEFT JOIN "materialCategories" mc_original ON mc_original."categoryId" = mm."categoryId"
+        LEFT JOIN "vendorRateContractItem" vrci ON vrci."materialId" = mm."materialId" AND vrci."statusId" = '1'
+        LEFT JOIN "vendorRateContract" vrc ON vrc."vendorRateContractId" = vrci."vendorRateContractId" AND vrc."statusId" = '1'
+        LEFT JOIN cte ON cte."materialId" = mm."materialId"
+        LEFT JOIN "materialBrands" mb ON mb."brandId" = mm."brandId"
+        LEFT JOIN "companies" c ON c."companyId" = vrc."companyId" AND c."statusId" = '1'
+        LEFT JOIN "states" s ON s."stateId" = c."stateId"
+        WHERE mm."statusId" = '1'
+        AND mm."productSpecification" IS NOT NULL
+        AND mm."materialId"::text NOT ILIKE '7%';
     """
     df = pd.read_sql(query, conn)
     df.to_json(MAIN_RAW, orient="records", lines=True)
@@ -599,15 +457,13 @@ def run_main(conn, client):
                     "UOM": row.get("UOM"),
                     "companyERPCodes": [], "vendors": [], "ARCvendors": []
                 }
-                # productSpecificationJSON is kept OUT of the doc that gets
-                # uploaded to spec — spec's schema/documents stay exactly
-                # as they were. Captured separately here for
-                # run_material_attributes() to use afterward.
                 material_json[mid] = row.get("productSpecificationJSON")
             if row.get("VRC"):
                 vendor = {
                     "VRC": row.get("VRC"), "companyName": row.get("companyName"),
                     "geoMapType": row.get("geoMapType"), "stateName": row.get("stateName"),
+                    "city": row.get("city"),
+                    "pincode": str(row["pinCode"]) if row.get("pinCode") is not None else None,
                     "vrcListPrice": row.get("vrcListPrice"), "discount": row.get("discount"),
                     "contractPrice": row.get("contractPrice"), "leadTime": row.get("leadTime")
                 }
@@ -635,7 +491,6 @@ def run_main(conn, client):
     upload_file(client, "spec", MAIN_GROUPED, batch_size=5000)
     delete_stale_documents(client, "spec", grouped.keys())
     return grouped, material_json
-
 
 def run_temp(conn, client):
     print("\n=== TEMP (temp) ===")
@@ -681,9 +536,6 @@ def run_temp(conn, client):
                     "UOM": row.get("UOM"), "isTemporary": "true",
                     "companyERPCodes": [], "ARCvendors": []
                 }
-                # Kept OUT of the doc uploaded to temp, same reasoning as
-                # run_main — temp's schema/documents stay exactly as they
-                # were. Captured separately for run_material_attributes().
                 temp_material_json[mid] = row.get("productSpecificationJSON")
             if row.get("ARC"):
                 arcVendor = {
@@ -712,16 +564,16 @@ def run_temp(conn, client):
 def run_vmi(conn, client):
     print("\n=== VMI (vmi_tags) ===")
     query = """
-    select mm."materialId",
-           case when "vmiPerm"."permMaterialId" is not null then 'VMI' end as "VMI_perm",
-           "vmiPerm"."materialId" as "vmiPerm_linkedMaterialId",
-           case when "vmiDirect"."materialId" is not null then 'VMI' end as "VMI_direct",
-           "vmiDirect"."permMaterialId" as "vmiDirect_linkedMaterialId"
-    from "materialMaster" mm
-    left join "VMIContractItems" "vmiPerm" on "vmiPerm"."permMaterialId" = mm."materialId" and "vmiPerm"."statusId" = 1
-    left join "VMIContractItems" "vmiDirect" on "vmiDirect"."materialId" = mm."materialId" and "vmiDirect"."statusId" = 1
-    where mm."statusId" = '1'
-      and (("vmiPerm"."permMaterialId" is not null) or ("vmiDirect"."materialId" is not null));
+    SELECT
+        mm."materialId",
+        CASE WHEN "vmiPerm"."permMaterialId" IS NOT NULL THEN 'VMI' END AS "VMI_perm",
+        "vmiPerm"."materialId" AS "vmiPerm_linkedMaterialId"
+    FROM "materialMaster" mm
+    LEFT JOIN "VMIContractItems" "vmiPerm"
+        ON "vmiPerm"."permMaterialId" = mm."materialId"
+        AND "vmiPerm"."statusId" = 1
+    WHERE mm."statusId" = '1'
+    AND "vmiPerm"."permMaterialId" IS NOT NULL;
     """
     df = pd.read_sql(query, conn)
     df.to_json(VMI_RAW, orient="records", lines=True)
@@ -753,15 +605,15 @@ def run_vmi(conn, client):
     upload_file(client, "vmi_tags", VMI_GROUPED, batch_size=500)
     delete_stale_documents(client, "vmi_tags", vmi_docs.keys())
 
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
 def main():
     print("=" * 70)
     print(f"Typesense sync started: {datetime.now():%Y-%m-%d %H:%M:%S}  (date tag: {DATE_TAG})")
     print("=" * 70)
+
+    if not TYPESENSE_API_KEY:
+        raise RuntimeError(
+            "TS_API_KEY is not set. Set it as an environment variable before running."
+        )
 
     client = typesense.Client({
         'nodes': [{'host': TYPESENSE_HOST, 'port': '443', 'protocol': 'https'}],
@@ -771,20 +623,29 @@ def main():
 
     conn = None
     try:
-        conn = psycopg2.connect(
-            host=PG_HOST, database=PG_DATABASE, user=PG_USER,
-            password=PG_PASSWORD, port=PG_PORT
-        )
+        conn = get_db_connection()
         grouped, material_json = run_main(conn, client)
-        grouped_temp, temp_material_json = run_temp(conn, client)
-        run_vmi(conn, client)
-        run_derived_collections(client, grouped, grouped_temp)
-        run_material_attributes(client, grouped, material_json, grouped_temp, temp_material_json)
-        run_spec_with_attributes(client, grouped, material_json)
     finally:
-        if conn is not None:
-            conn.close()
-            print("\nDB connection closed.")
+        _close_conn(conn, "Main")
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        grouped_temp, temp_material_json = run_temp(conn, client)
+    finally:
+        _close_conn(conn, "Temp")
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        run_vmi(conn, client)
+    finally:
+        _close_conn(conn, "VMI")
+
+    run_derived_collections(client, grouped, grouped_temp)
+    run_material_attributes(
+        client, grouped, material_json, grouped_temp, temp_material_json
+    )
 
     cleanup_old_files()
     print(f"\nSync finished OK: {datetime.now():%Y-%m-%d %H:%M:%S}")
@@ -794,7 +655,6 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
-        # Any failure prints a full traceback so the log file captures it.
         print("\n!!! SYNC FAILED !!!")
         traceback.print_exc()
         sys.exit(1)
